@@ -358,3 +358,7 @@ License
 
 MIT 
 
+⸻
+
+This project interacts with YouTube endpoints.
+Users are responsible for complying with YouTube’s Terms of Service.
