@@ -14,10 +14,9 @@ Install:
 
 from __future__ import annotations
 
-import argparse
+
 import re
-import sys
-import os
+
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -25,10 +24,9 @@ from typing import Any, Dict, List, Optional
 
 from youtube_transcript_api import (
     YouTubeTranscriptApi,
-    TranscriptsDisabled,
     NoTranscriptFound,
-    CouldNotRetrieveTranscript,
 )
+
 
 VIDEO_ID_PATTERNS = [
     r"(?:v=|/videos/|embed/|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})",
@@ -43,7 +41,7 @@ CLEANUP_RE = re.compile(
 )
 
 
-def fetch_and_write_transcript(
+def fetch_with_api(
     url_or_id: str,
     out_dir: Path,
     *,
@@ -64,7 +62,7 @@ def fetch_and_write_transcript(
         fallback_any=fallback_any,
     )
 
-    entries = fetch_transcript(video_id, opts)
+    entries = fetch_transcript_entries(video_id, opts)
 
     text = build_text(
         entries,
@@ -140,25 +138,10 @@ def _list_transcripts_compat(video_id: str):
     ytt_api = YouTubeTranscriptApi()
     if hasattr(ytt_api, "list"):
         return ytt_api.list(video_id)  # >=1.2.x
-    return YouTubeTranscriptApi.list_transcripts(video_id)  # legacy
+    return YouTubeTranscriptApi.list_transcripts(video_id)  # type: ignore # legacy
 
 
-def _fetch_transcript_compat(video_id: str, languages: Optional[List[str]] = None):
-    """
-    New API: ytt_api.fetch(video_id, languages=[...])
-    Old API: YouTubeTranscriptApi.get_transcript(video_id, languages=[...])
-    """
-    ytt_api = YouTubeTranscriptApi()
-    if hasattr(ytt_api, "fetch"):
-        if languages:
-            return ytt_api.fetch(video_id, languages=languages)
-        return ytt_api.fetch(video_id)
-    # legacy
-    return YouTubeTranscriptApi.get_transcript(video_id, languages=languages) if languages else \
-           YouTubeTranscriptApi.get_transcript(video_id)
-
-
-def fetch_transcript(video_id: str, opts: FetchOptions) -> List[Dict[str, Any]]:
+def fetch_transcript_entries(video_id: str, opts: FetchOptions) -> List[Dict[str, Any]]:
     """
     Prefer manually-created transcript in requested language; fall back to generated.
     If requested lang is missing and fallback_any=True, pick best available.
@@ -182,9 +165,11 @@ def fetch_transcript(video_id: str, opts: FetchOptions) -> List[Dict[str, Any]]:
     else:
         transcript_obj = pick_default_transcript(tlist)
 
+    # if transcript_obj is None:
+    #     raise NoTranscriptFound(video_id)
     if transcript_obj is None:
-        raise NoTranscriptFound(video_id)
-
+        raise ValueError("No transcript available for requested language(s)") 
+    
     if opts.translate_to:
         if not getattr(transcript_obj, "is_translatable", False):
             raise ValueError("Selected transcript is not translatable.")
@@ -198,7 +183,7 @@ def fetch_transcript(video_id: str, opts: FetchOptions) -> List[Dict[str, Any]]:
     # New API returns FetchedTranscript with to_raw_data(); old API returns list[dict].
     if hasattr(fetched, "to_raw_data"):
         return fetched.to_raw_data()
-    return fetched
+    return fetched # type: ignore
 
 
 def build_text(
@@ -223,130 +208,3 @@ def build_text(
 
     return line_join.join(lines).strip() + "\n"
 
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Download YouTube transcripts to a text file.")
-    ap.add_argument("url_or_id", help="YouTube video URL or 11-char video id.")
-    ap.add_argument("--lang", default=None, help="Preferred transcript language code (e.g., en, it).")
-    ap.add_argument(
-        "--fallback-any",
-        action="store_true",
-        help="If requested language not found, fall back to any available transcript.",
-    )
-    ap.add_argument("--translate-to", default=None, help="Translate transcript to this language code.")
-    ap.add_argument("--with-timestamps", action="store_true", help="Prefix each line with [HH:MM:SS].")
-    ap.add_argument(
-        "--timestamp-ms",
-        action="store_true",
-        help="Use millisecond timestamps (requires --with-timestamps).",
-    )
-    ap.add_argument("-o", "--outdir", default=None, help="Output directory (default: LOCAL_DATA_PATH/transcript).")
-    ap.add_argument(
-        "--join",
-        choices=["space", "newline"],
-        default="newline",
-        help="Join transcript lines with spaces or newlines.",
-    )
-    ap.add_argument("--clean", action="store_true", help="Remove common caption artifacts like [Music].")
-    ap.add_argument(
-        "--filename",
-        default=None,
-        help="Output filename (default: <video_id>_<lang_or_auto>.txt).",
-    )
-    ap.add_argument(
-        "--strict-lang",
-        action="store_true",
-        help="Fail if --lang is not available. Overrides --fallback-any.",
-    )
-
-    args = ap.parse_args()
-    line_join = " " if args.join == "space" else "\n"
-
-    try:
-        video_id = extract_video_id(args.url_or_id)
-    except ValueError as e:
-        print(str(e), file=sys.stderr)
-        sys.exit(2)
-
-    opts = FetchOptions(
-        lang=args.lang,
-        translate_to=args.translate_to,
-        fallback_any=(args.fallback_any and not args.strict_lang),
-    )
-
-    try:
-        entries = fetch_transcript(video_id, opts)
-    except TranscriptsDisabled:
-        print("Transcripts are disabled for this video.", file=sys.stderr)
-        sys.exit(1)
-    except NoTranscriptFound:
-        try:
-            langs = [t.language_code for t in _list_transcripts_compat(video_id)]
-        except Exception:
-            langs = []
-        if args.lang:
-            print(
-                f"No transcript found for language '{args.lang}'. "
-                + (f"Available: {langs}" if langs else ""),
-                file=sys.stderr,
-            )
-        else:
-            print(
-                "No transcript found for this video. "
-                + (f"Available: {langs}" if langs else ""),
-                file=sys.stderr,
-            )
-        sys.exit(1)
-    except CouldNotRetrieveTranscript as e:
-        print(f"Could not retrieve transcript: {e}", file=sys.stderr)
-        sys.exit(1)
-    except ValueError as e:
-        print(str(e), file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print(f"Unexpected error fetching transcript: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    text = build_text(
-        entries,
-        with_timestamps=args.with_timestamps,
-        timestamp_ms=args.timestamp_ms,
-        line_join=line_join,
-        do_clean=args.clean,
-    )
-
-    base_path = os.getenv("LOCAL_DATA_PATH", "./data")
-    default_outdir = Path(base_path).parent / "transcript"
-   
-    outdir = Path(args.outdir) if args.outdir else default_outdir
-    outdir.mkdir(parents=True, exist_ok=True)
-
-    lang_tag = args.translate_to or args.lang or "auto"
-    default_name = f"{video_id}_{lang_tag}.txt"
-    filename = safe_filename(args.filename) if args.filename else default_name
-
-    # outpath = outdir / filename
-    # if outpath.suffix.lower() != ".txt":
-    #     outpath = outpath.with_suffix(".txt")
-    # outpath.write_text(text, encoding="utf-8")
-    # print(str(outpath))
-    
-    outpath = fetch_and_write_transcript(
-        args.url_or_id,
-        outdir,
-        lang=args.lang,
-        translate_to=args.translate_to,
-        fallback_any=args.fallback_any and not args.strict_lang,
-        with_timestamps=args.with_timestamps,
-        timestamp_ms=args.timestamp_ms,
-        join=args.join,
-        clean=args.clean,
-        filename=args.filename,
-    )
-
-    print(outpath)
-
-
-
-if __name__ == "__main__":
-    main()
